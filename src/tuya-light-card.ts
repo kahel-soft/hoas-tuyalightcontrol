@@ -6,8 +6,9 @@ import {
   formatCountdownSeconds,
   getBrightnessPct,
   getDisplaySegments,
+  getEffectiveRgbicState,
+  getGroupMemberEntityIds,
   getLightAccentCss,
-  getRgbicState,
 } from "./ha-helpers";
 import "./popup-sheet";
 import type { TuyaLightPopup } from "./popup-sheet";
@@ -291,7 +292,8 @@ export class TuyaLightControlCard extends LitElement {
     const icon = String(st.attributes?.icon || "mdi:led-strip-variant");
     const bPct = getBrightnessPct(st);
     const accent = getLightAccentCss(st);
-    const rgbic = getRgbicState(st);
+    const rgbic = getEffectiveRgbicState(this.hass, this._config.entity);
+    const groupMembers = getGroupMemberEntityIds(this.hass, this._config.entity);
     const related = discoverRelatedEntities(this.hass, this._config);
     const timerSec =
       related.countdownEntity && this.hass.states[related.countdownEntity]
@@ -306,7 +308,7 @@ export class TuyaLightControlCard extends LitElement {
           miniDots.push(hsToCss(h, s, 100));
         }
       } else if (rgbic?.mode === "paint") {
-        const segs = getDisplaySegments(st, 20);
+        const segs = getDisplaySegments(this.hass, this._config.entity, 20);
         for (const idx of [0, 6, 13, 19]) {
           const seg = segs[idx];
           if (seg) miniDots.push(hsToCss(seg[0], seg[1], 100));
@@ -316,16 +318,17 @@ export class TuyaLightControlCard extends LitElement {
       }
     }
 
-    let statusText = "Aus";
+    let statusText = groupMembers.length > 0 ? `${groupMembers.length} Lichter · Aus` : "Aus";
     if (isOn) {
+      const prefix = groupMembers.length > 0 ? `${groupMembers.length} Lichter · ` : "";
       if (rgbic?.mode === "music" || String(st.attributes?.effect || "").toLowerCase() === "music") {
-        statusText = "Musik-Modus";
+        statusText = `${prefix}Musik-Modus`;
       } else if (rgbic?.mode === "dreamlight_scene" && rgbic.active_scene_id) {
-        statusText = `Szene · ${bPct}%`;
+        statusText = `${prefix}Szene · ${bPct}%`;
       } else if (rgbic?.mode === "paint") {
-        statusText = `Segment-Farben · ${bPct}%`;
+        statusText = `${prefix}Segment-Farben · ${bPct}%`;
       } else {
-        statusText = `An · ${bPct}%`;
+        statusText = `${prefix}An · ${bPct}%`;
       }
       if (timerSec > 0) {
         statusText += ` · ⏱ ${formatCountdownSeconds(timerSec)}`;

@@ -11,29 +11,166 @@ import type {
   TuyaLightControlCardConfig,
 } from "./types";
 
-/** Extract typed RGBIC capabilities exposed by tuya_lamp_local v2.2+ (if present). */
+/** Return leaf light.* member entity IDs if entityId is an HA Light Group, otherwise []. */
+export function getGroupMemberEntityIds(
+  hass: HomeAssistant | undefined,
+  entityId: string | undefined,
+  visited = new Set<string>()
+): string[] {
+  if (!hass?.states || !entityId || visited.has(entityId)) return [];
+  visited.add(entityId);
+  const st = hass.states[entityId];
+  const rawMembers = st?.attributes?.entity_id;
+  if (!Array.isArray(rawMembers) || rawMembers.length === 0) return [];
+
+  const result: string[] = [];
+  for (const m of rawMembers) {
+    if (typeof m !== "string" || !m.startsWith("light.")) continue;
+    const nested = getGroupMemberEntityIds(hass, m, visited);
+    if (nested.length > 0) {
+      for (const n of nested) {
+        if (!result.includes(n)) result.push(n);
+      }
+    } else if (!result.includes(m)) {
+      result.push(m);
+    }
+  }
+  return result;
+}
+
+/** Return true if entityId is an HA Light Group containing >= 1 light members. */
+export function isLightGroup(
+  hass: HomeAssistant | undefined,
+  entityId: string | undefined
+): boolean {
+  return getGroupMemberEntityIds(hass, entityId).length > 0;
+}
+
+/** Resolve target entity IDs: leaf group members for groups, or [entityId] for single lights. */
+export function resolveEffectiveTargets(
+  hass: HomeAssistant | undefined,
+  entityId: string | undefined
+): string[] {
+  if (!entityId) return [];
+  const members = getGroupMemberEntityIds(hass, entityId);
+  return members.length > 0 ? members : [entityId];
+}
+
+/** Extract typed RGBIC capabilities exposed by tuya_lamp_local v2.2+ on a single entity. */
 export function getRgbicCapabilities(stateObj: HassEntity | undefined): RgbicCapabilities | null {
   const raw = stateObj?.attributes?.rgbic_capabilities;
   if (!raw || typeof raw !== "object") return null;
   return raw as RgbicCapabilities;
 }
 
-/** Extract typed RGBIC live state exposed by tuya_lamp_local v2.2+ (if present). */
+/** Extract effective RGBIC capabilities for either a single light or an HA Light Group. */
+export function getEffectiveRgbicCapabilities(
+  hass: HomeAssistant | undefined,
+  entityId: string | undefined
+): RgbicCapabilities | null {
+  if (!hass?.states || !entityId) return null;
+  const direct = getRgbicCapabilities(hass.states[entityId]);
+  if (direct) return direct;
+
+  const members = getGroupMemberEntityIds(hass, entityId);
+  if (!members.length) return null;
+
+  const memberCaps = members
+    .map((m) => getRgbicCapabilities(hass.states[m]))
+    .filter((c): c is RgbicCapabilities => c !== null);
+  if (!memberCaps.length) return null;
+
+  const paintable = memberCaps.filter((c) => c.paint_dp && (c.segment_count ?? 20) > 1);
+  const scenable = memberCaps.filter((c) => c.scene_dp);
+  const musicable = memberCaps.filter((c) => c.music_dp);
+
+  return {
+    paint_dp: paintable.length > 0 ? paintable[0].paint_dp : null,
+    scene_dp: scenable.length > 0 ? scenable[0].scene_dp : null,
+    music_dp: musicable.length > 0 ? musicable[0].music_dp : null,
+    segment_count:
+      paintable.length > 0
+        ? Math.min(...paintable.map((c) => c.segment_count ?? 20))
+        : memberCaps[0].segment_count ?? 20,
+    pixel_count: memberCaps.find((c) => c.pixel_count != null)?.pixel_count ?? null,
+    color_order: memberCaps.find((c) => c.color_order != null)?.color_order ?? null,
+    paint_version: paintable[0]?.paint_version ?? memberCaps[0].paint_version ?? 0,
+  };
+}
+
+/** Return the target entity IDs (single or group members) that support the given RGBIC feature. */
+export function getRgbicTargetEntityIds(
+  hass: HomeAssistant | undefined,
+  entityId: string | undefined,
+  feature: "paint" | "scene" | "music" | "any" = "any"
+): string[] {
+  if (!hass?.states || !entityId) return [];
+  const targets = resolveEffectiveTargets(hass, entityId);
+  return targets.filter((eid) => {
+    const caps = getRgbicCapabilities(hass.states[eid]);
+    if (!caps) return false;
+    if (feature === "paint") return Boolean(caps.paint_dp && (caps.segment_count ?? 20) > 1);
+    if (feature === "scene") return Boolean(caps.scene_dp);
+    if (feature === "music") return Boolean(caps.music_dp);
+    return Boolean(caps.paint_dp || caps.scene_dp || caps.music_dp);
+  });
+}
+
+/** Extract typed RGBIC live state exposed by tuya_lamp_local v2.2+ on a single entity. */
 export function getRgbicState(stateObj: HassEntity | undefined): RgbicState | null {
   const raw = stateObj?.attributes?.rgbic_state;
   if (!raw || typeof raw !== "object") return null;
   return raw as RgbicState;
 }
 
-/** Return true if the light supports DP 61 segment painting (or has segment_count > 1). */
-export function supportsSegmentPaint(stateObj: HassEntity | undefined): boolean {
-  const caps = getRgbicCapabilities(stateObj);
+/** Extract effective RGBIC live state for a single light or group (prefers first active member). */
+export function getEffectiveRgbicState(
+  hass: HomeAssistant | undefined,
+  entityId: string | undefined
+): RgbicState | null {
+  if (!hass?.states || !entityId) return null;
+  const direct = getRgbicState(hass.states[entityId]);
+  if (direct) return direct;
+
+  const members = getGroupMemberEntityIds(hass, entityId);
+  if (!members.length) return null;
+
+  // Prefer first member that is currently ON and has RGBIC state
+  for (const m of members) {
+    const st = hass.states[m];
+    if (st?.state === "on") {
+      const r = getRgbicState(st);
+      if (r) return r;
+    }
+  }
+  for (const m of members) {
+    const r = getRgbicState(hass.states[m]);
+    if (r) return r;
+  }
+  return null;
+}
+
+/** Return true if the light (or light group) supports DP 61 segment painting. */
+export function supportsSegmentPaint(
+  hassOrState: HomeAssistant | HassEntity | undefined,
+  entityId?: string
+): boolean {
+  const caps =
+    entityId && hassOrState && "states" in hassOrState
+      ? getEffectiveRgbicCapabilities(hassOrState as HomeAssistant, entityId)
+      : getRgbicCapabilities(hassOrState as HassEntity | undefined);
   return Boolean(caps?.paint_dp && (caps.segment_count ?? 20) > 1);
 }
 
-/** Return true if the light supports DP 51 Dreamlight scenes. */
-export function supportsDreamlightScenes(stateObj: HassEntity | undefined): boolean {
-  const caps = getRgbicCapabilities(stateObj);
+/** Return true if the light (or light group) supports DP 51 Dreamlight scenes. */
+export function supportsDreamlightScenes(
+  hassOrState: HomeAssistant | HassEntity | undefined,
+  entityId?: string
+): boolean {
+  const caps =
+    entityId && hassOrState && "states" in hassOrState
+      ? getEffectiveRgbicCapabilities(hassOrState as HomeAssistant, entityId)
+      : getRgbicCapabilities(hassOrState as HassEntity | undefined);
   return Boolean(caps?.scene_dp);
 }
 
@@ -55,10 +192,15 @@ export function supportsDedicatedWhite(stateObj: HassEntity | undefined): boolea
   return modes.includes("white");
 }
 
-/** Return true if the light supports Music mode (either DP 52 or "Music" in effect_list). */
-export function supportsMusicMode(stateObj: HassEntity | undefined): boolean {
-  if (getRgbicCapabilities(stateObj)?.music_dp) return true;
-  const effects: string[] = stateObj?.attributes?.effect_list || [];
+/** Return true if the light (or group) supports Music mode (either DP 52 or "Music" in effect_list). */
+export function supportsMusicMode(
+  hass: HomeAssistant | undefined,
+  entityId: string | undefined
+): boolean {
+  if (!hass?.states || !entityId) return false;
+  if (getEffectiveRgbicCapabilities(hass, entityId)?.music_dp) return true;
+  const st = hass.states[entityId];
+  const effects: string[] = st?.attributes?.effect_list || [];
   return effects.some((e) => e.toLowerCase() === "music");
 }
 
@@ -114,7 +256,7 @@ export function getBrightnessPct(stateObj: HassEntity | undefined): number {
   return 100;
 }
 
-/** Read current HS color from entity state (or fallback warm/cool white). */
+/** Read current HS color from entity state (or fallback blue). */
 export function getCurrentHs(stateObj: HassEntity | undefined): [number, number] {
   const hs = stateObj?.attributes?.hs_color;
   if (Array.isArray(hs) && hs.length >= 2) {
@@ -150,16 +292,18 @@ export function getLightAccentCss(stateObj: HassEntity | undefined): string {
   return "rgb(255, 244, 224)";
 }
 
-/** Derive the display segments array (length segmentCount) from RGBIC state or solid color fallback. */
+/** Derive the display segments array (length segmentCount) from single or group RGBIC state. */
 export function getDisplaySegments(
-  stateObj: HassEntity | undefined,
+  hass: HomeAssistant | undefined,
+  entityId: string | undefined,
   segmentCount = 20
 ): SegmentColor[] {
+  const stateObj = entityId ? hass?.states?.[entityId] : undefined;
   const isOn = stateObj?.state === "on";
   if (!isOn) {
     return Array.from({ length: segmentCount }, () => null);
   }
-  const rgbic = getRgbicState(stateObj);
+  const rgbic = getEffectiveRgbicState(hass, entityId);
   if (
     rgbic?.mode === "paint" &&
     Array.isArray(rgbic.segments) &&
@@ -191,17 +335,19 @@ export function getDisplaySegments(
   return Array.from({ length: segmentCount }, () => [h, s, bPct]);
 }
 
-/** Resolve automatic preview mode based on device capabilities, icon, and name. */
+/** Resolve automatic preview mode based on device/group capabilities, icon, and name. */
 export function resolvePreviewMode(
   config: TuyaLightControlCardConfig,
-  stateObj: HassEntity | undefined,
+  hass: HomeAssistant | undefined,
+  entityId: string | undefined,
   related: RelatedDeviceEntities
 ): Exclude<PreviewMode, "auto"> {
   if (config.preview_mode && config.preview_mode !== "auto") {
     return config.preview_mode;
   }
+  const stateObj = entityId ? hass?.states?.[entityId] : undefined;
   if (related.auxLightEntity) return "floor_lamp";
-  const caps = getRgbicCapabilities(stateObj);
+  const caps = getEffectiveRgbicCapabilities(hass, entityId);
   const name = `${stateObj?.entity_id || ""} ${stateObj?.attributes?.friendly_name || ""}`.toLowerCase();
   const icon = String(stateObj?.attributes?.icon || "").toLowerCase();
   if (name.includes("bar") || name.includes("wandlicht")) return "bar";
@@ -216,24 +362,71 @@ export function resolvePreviewMode(
   return "bulb";
 }
 
-/** Auto-discover related entities on the same Home Assistant device (timer, pixel count, color order, etc.). */
+/** Auto-discover related entities on a single device or across all members of an HA Light Group. */
 export function discoverRelatedEntities(
   hass: HomeAssistant | undefined,
-  config: TuyaLightControlCardConfig
+  config: TuyaLightControlCardConfig,
+  overrideEntityId?: string
 ): RelatedDeviceEntities {
+  const targetEntity = overrideEntityId || config.entity;
   const result: RelatedDeviceEntities = {
     deviceId: null,
     areaName: null,
     countdownEntity: config.timer_entity || null,
+    countdownEntities: config.timer_entity ? [config.timer_entity] : [],
     pixelCountEntity: null,
     colorOrderEntity: null,
     doNotDisturbEntity: null,
     auxLightEntity: config.aux_entity || null,
   };
-  if (!hass || !config.entity) return result;
+  if (!hass || !targetEntity) return result;
 
   const entitiesMap = hass.entities || {};
-  const mainEntry = entitiesMap[config.entity];
+  const members = getGroupMemberEntityIds(hass, targetEntity);
+
+  // Light Group discovery: aggregate countdown timers across members & resolve common area
+  if (members.length > 0) {
+    const groupEntry = entitiesMap[targetEntity];
+    const areaIds = new Set<string>();
+    if (groupEntry?.area_id) areaIds.add(groupEntry.area_id);
+
+    const memberDeviceIds = new Set<string>();
+    for (const m of members) {
+      const mEntry = entitiesMap[m];
+      if (mEntry?.device_id) memberDeviceIds.add(mEntry.device_id);
+      const mArea =
+        mEntry?.area_id ||
+        (mEntry?.device_id ? hass.devices?.[mEntry.device_id]?.area_id : null);
+      if (mArea) areaIds.add(mArea);
+    }
+
+    if (areaIds.size === 1) {
+      const onlyArea = Array.from(areaIds)[0];
+      if (hass.areas?.[onlyArea]) {
+        result.areaName = hass.areas[onlyArea].name;
+      }
+    }
+
+    for (const [eid, entry] of Object.entries(entitiesMap)) {
+      if (!entry.device_id || !memberDeviceIds.has(entry.device_id)) continue;
+      const tkey = (entry.translation_key || "").toLowerCase();
+      if (
+        eid.startsWith("number.") &&
+        (tkey.includes("countdown") || eid.includes("countdown_timer"))
+      ) {
+        if (!result.countdownEntities.includes(eid)) {
+          result.countdownEntities.push(eid);
+        }
+      }
+    }
+    if (!result.countdownEntity && result.countdownEntities.length > 0) {
+      result.countdownEntity = result.countdownEntities[0];
+    }
+    return result;
+  }
+
+  // Single-entity device discovery
+  const mainEntry = entitiesMap[targetEntity];
   const deviceId = mainEntry?.device_id || null;
   result.deviceId = deviceId;
 
@@ -247,14 +440,14 @@ export function discoverRelatedEntities(
 
   if (deviceId) {
     for (const [eid, entry] of Object.entries(entitiesMap)) {
-      if (entry.device_id !== deviceId || eid === config.entity) continue;
+      if (entry.device_id !== deviceId || eid === targetEntity) continue;
       const tkey = (entry.translation_key || "").toLowerCase();
       if (
-        !result.countdownEntity &&
         eid.startsWith("number.") &&
         (tkey.includes("countdown") || eid.includes("countdown_timer"))
       ) {
-        result.countdownEntity = eid;
+        if (!result.countdownEntity) result.countdownEntity = eid;
+        if (!result.countdownEntities.includes(eid)) result.countdownEntities.push(eid);
       } else if (
         !result.pixelCountEntity &&
         eid.startsWith("number.") &&
@@ -286,19 +479,20 @@ export function discoverRelatedEntities(
   return result;
 }
 
-/** Find all Home Assistant scene.* entities referencing this light entity. */
+/** Find all Home Assistant scene.* entities referencing this light or any member of this group. */
 export function discoverHaScenesForEntity(
   hass: HomeAssistant | undefined,
   entityId: string
 ): Array<{ entity_id: string; name: string; icon: string; entityCount: number }> {
   if (!hass?.states || !entityId) return [];
+  const targets = new Set<string>([entityId, ...getGroupMemberEntityIds(hass, entityId)]);
   const matches: Array<{ entity_id: string; name: string; icon: string; entityCount: number }> = [];
   for (const [eid, st] of Object.entries(hass.states)) {
     if (!eid.startsWith("scene.")) continue;
     const members: string[] = Array.isArray(st.attributes?.entity_id)
       ? st.attributes.entity_id
       : [];
-    if (members.includes(entityId)) {
+    if (members.some((m) => targets.has(m))) {
       matches.push({
         entity_id: eid,
         name: String(st.attributes?.friendly_name || eid.replace(/^scene\./, "")),
@@ -328,7 +522,6 @@ export async function loadFavorites(
   entityId: string,
   helperEntity?: string
 ): Promise<Array<[number, number]>> {
-  // 1. Optional input_text helper (works for non-admin tablets)
   if (helperEntity && hass.states[helperEntity]) {
     try {
       const parsed = JSON.parse(hass.states[helperEntity].state);
@@ -342,7 +535,6 @@ export async function loadFavorites(
     }
   }
 
-  // 2. HA-native per-light favorite_colors from entity registry
   try {
     const regEntry = await hass.callWS<any>({
       type: "config/entity_registry/get",
@@ -356,10 +548,9 @@ export async function loadFavorites(
     }
     if (result.length > 0) return result;
   } catch {
-    // Non-admin or unavailable: fall back cleanly
+    // Non-admin or unavailable
   }
 
-  // Default tasteful quick-favorites
   return [
     [28, 85],
     [210, 90],

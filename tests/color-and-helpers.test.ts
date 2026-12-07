@@ -15,7 +15,13 @@ import {
   discoverRelatedEntities,
   formatCountdownSeconds,
   getDeviceEffects,
+  getEffectiveRgbicCapabilities,
+  getEffectiveRgbicState,
+  getGroupMemberEntityIds,
+  getRgbicTargetEntityIds,
   resolvePreviewMode,
+  supportsDreamlightScenes,
+  supportsSegmentPaint,
 } from "../src/ha-helpers";
 import type { HassEntity, HomeAssistant } from "../src/types";
 
@@ -25,7 +31,7 @@ describe("color-utils", () => {
     for (const row of COLOR_CARD_GRID) {
       expect(row).toHaveLength(12);
     }
-    expect(COLOR_CARD_GRID[4][0]).toEqual([0, 100]); // vivid red bottom-left
+    expect(COLOR_CARD_GRID[4][0]).toEqual([0, 100]);
   });
 
   it("includes 22 Smart Life combination palettes", () => {
@@ -158,14 +164,110 @@ describe("ha-helpers", () => {
     const related = discoverRelatedEntities(hass, cfg);
     expect(related.areaName).toBe("Büro Kai");
     expect(related.countdownEntity).toBe("number.buro_kai_led_gastebett_countdown_timer");
+    expect(related.countdownEntities).toEqual(["number.buro_kai_led_gastebett_countdown_timer"]);
     expect(related.pixelCountEntity).toBe("number.buro_kai_led_gastebett_pixel_count");
     expect(related.colorOrderEntity).toBe("select.buro_kai_led_gastebett_color_order");
-    expect(resolvePreviewMode(cfg, hass.states["light.gaming_led_couch"], related)).toBe("strip");
+    expect(resolvePreviewMode(cfg, hass, "light.gaming_led_couch", related)).toBe("strip");
 
     const scenes = discoverHaScenesForEntity(hass, "light.gaming_led_couch");
     expect(scenes).toHaveLength(1);
     expect(scenes[0].name).toBe("PC Gaming");
     expect(scenes[0].entityCount).toBe(2);
+  });
+
+  it("resolves HA Light Groups for RGBIC capabilities, live state, fan-out targets, and timers", () => {
+    const hass = {
+      states: {
+        "light.gamingzone_lightbars_gruppe": {
+          entity_id: "light.gamingzone_lightbars_gruppe",
+          state: "on",
+          attributes: {
+            friendly_name: "Gamingzone Lightbars Gruppe",
+            supported_color_modes: ["hs", "white"],
+            entity_id: ["light.gaming_light_bar_1", "light.gaming_light_bar_2"],
+          },
+        },
+        "light.gaming_light_bar_1": {
+          entity_id: "light.gaming_light_bar_1",
+          state: "off",
+          attributes: {
+            friendly_name: "Light Bar 1",
+            rgbic_capabilities: { paint_dp: "61", scene_dp: "51", segment_count: 20, pixel_count: 33 },
+            rgbic_state: { mode: "solid", gradient: false, segments: [[200, 50, 100]] },
+          },
+        },
+        "light.gaming_light_bar_2": {
+          entity_id: "light.gaming_light_bar_2",
+          state: "on",
+          attributes: {
+            friendly_name: "Light Bar 2",
+            rgbic_capabilities: { paint_dp: "61", scene_dp: "51", segment_count: 20, pixel_count: 33 },
+            rgbic_state: {
+              mode: "dreamlight_scene",
+              gradient: true,
+              active_scene_id: "iceland_blue",
+              active_scene_colors: [[193, 97], [180, 48]],
+              segments: [[193, 97, 100]],
+            },
+          },
+        },
+        "scene.gaming_zone_gaming": {
+          entity_id: "scene.gaming_zone_gaming",
+          state: "2026-12-07",
+          attributes: {
+            friendly_name: "PC Gaming",
+            entity_id: ["light.gaming_light_bar_1", "light.gaming_light_bar_2"],
+          },
+        },
+      },
+      entities: {
+        "light.gaming_light_bar_1": { entity_id: "light.gaming_light_bar_1", device_id: "dev_lb1", area_id: "buro" },
+        "light.gaming_light_bar_2": { entity_id: "light.gaming_light_bar_2", device_id: "dev_lb2", area_id: "buro" },
+        "number.lb1_countdown": { entity_id: "number.lb1_countdown", device_id: "dev_lb1", translation_key: "countdown" },
+        "number.lb2_countdown": { entity_id: "number.lb2_countdown", device_id: "dev_lb2", translation_key: "countdown" },
+      },
+      devices: {
+        dev_lb1: { id: "dev_lb1", area_id: "buro" },
+        dev_lb2: { id: "dev_lb2", area_id: "buro" },
+      },
+      areas: { buro: { area_id: "buro", name: "Büro Kai" } },
+    } as unknown as HomeAssistant;
+
+    const groupId = "light.gamingzone_lightbars_gruppe";
+    expect(getGroupMemberEntityIds(hass, groupId)).toEqual([
+      "light.gaming_light_bar_1",
+      "light.gaming_light_bar_2",
+    ]);
+
+    const caps = getEffectiveRgbicCapabilities(hass, groupId);
+    expect(caps?.paint_dp).toBe("61");
+    expect(caps?.scene_dp).toBe("51");
+    expect(caps?.segment_count).toBe(20);
+    expect(supportsSegmentPaint(hass, groupId)).toBe(true);
+    expect(supportsDreamlightScenes(hass, groupId)).toBe(true);
+
+    // Prefers the ON member's RGBIC state
+    const effState = getEffectiveRgbicState(hass, groupId);
+    expect(effState?.active_scene_id).toBe("iceland_blue");
+    expect(effState?.gradient).toBe(true);
+
+    // Fan-out targets both bars
+    expect(getRgbicTargetEntityIds(hass, groupId, "paint")).toEqual([
+      "light.gaming_light_bar_1",
+      "light.gaming_light_bar_2",
+    ]);
+
+    // Discovers common area and both countdown timers
+    const cfg = { type: "custom:tuya-light-control-card", entity: groupId };
+    const related = discoverRelatedEntities(hass, cfg);
+    expect(related.areaName).toBe("Büro Kai");
+    expect(related.countdownEntities).toEqual(["number.lb1_countdown", "number.lb2_countdown"]);
+    expect(resolvePreviewMode(cfg, hass, groupId, related)).toBe("bar");
+
+    // Discovers HA scenes referencing member lights
+    const scenes = discoverHaScenesForEntity(hass, groupId);
+    expect(scenes).toHaveLength(1);
+    expect(scenes[0].name).toBe("PC Gaming");
   });
 
   it("formats German countdown strings cleanly", () => {

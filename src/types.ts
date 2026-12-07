@@ -132,6 +132,7 @@ export interface RelatedDeviceEntities {
   deviceId: string | null;
   areaName: string | null;
   countdownEntity: string | null;
+  countdownEntities: string[];
   pixelCountEntity: string | null;
   colorOrderEntity: string | null;
   doNotDisturbEntity: string | null;

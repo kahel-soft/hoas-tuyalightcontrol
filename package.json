@@ -1,6 +1,6 @@
 {
   "name": "hoas-tuyalightcontrol",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Smart-Life-style RGBIC & smart light control card for Home Assistant (Liquid Glass theme, DP 61 segment painting, DP 51 Dreamlight scenes & DIY editor)",
   "type": "module",
   "scripts": {

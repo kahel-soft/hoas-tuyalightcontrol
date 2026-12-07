@@ -316,9 +316,17 @@ export class TuyaMorePanel extends LitElement {
   `;
 
   private _setCountdown(seconds: number): void {
-    const eid = this.related?.countdownEntity;
-    if (!this.hass || !eid) return;
-    this.hass.callService("number", "set_value", { entity_id: eid, value: seconds });
+    const targets = this.related?.countdownEntities?.length
+      ? this.related.countdownEntities
+      : this.related?.countdownEntity
+        ? [this.related.countdownEntity]
+        : [];
+    if (!this.hass || !targets.length) return;
+    void Promise.all(
+      targets.map((eid) =>
+        this.hass!.callService("number", "set_value", { entity_id: eid, value: seconds })
+      )
+    );
   }
 
   private _setPixelCount(val: number): void {
@@ -383,7 +391,11 @@ export class TuyaMorePanel extends LitElement {
           ? html`
               <div class="block">
                 <div class="block-head">
-                  <span>Countdown-Timer</span>
+                  <span>
+                    Countdown-Timer${(this.related?.countdownEntities?.length ?? 0) > 1
+                      ? ` (${this.related!.countdownEntities.length} synchron)`
+                      : ""}
+                  </span>
                   <span class="pill-value">${formatCountdownSeconds(countdownSec)}</span>
                 </div>
                 <div class="preset-row">

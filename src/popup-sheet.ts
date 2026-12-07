@@ -3,7 +3,6 @@ import { customElement, property, state } from "lit/decorators.js";
 import {
   FALLBACK_DREAMLIGHT_PRESETS,
   distributePaletteToSegments,
-  hsToCss,
 } from "./color-utils";
 import {
   buildWhiteTurnOnPayload,
@@ -13,9 +12,11 @@ import {
   getCurrentHs,
   getDeviceEffects,
   getDisplaySegments,
+  getEffectiveRgbicCapabilities,
+  getEffectiveRgbicState,
+  getGroupMemberEntityIds,
   getLightAccentCss,
-  getRgbicCapabilities,
-  getRgbicState,
+  getRgbicTargetEntityIds,
   loadFavorites,
   resolvePreviewMode,
   saveFavorites,
@@ -51,6 +52,8 @@ export class TuyaLightPopup extends LitElement {
   @state() private _tool: PaintTool = "fill";
   @state() private _gradient = false;
   @state() private _activeChannel: "main" | "aux" = "main";
+  /** When controlling an HA Light Group: null = whole group ("Alle"), or a single member entity_id */
+  @state() private _selectedMember: string | null = null;
   @state() private _activeCombinationId: string | null = null;
   @state() private _presets: DreamlightScene[] = [...FALLBACK_DREAMLIGHT_PRESETS];
   @state() private _diyScenes: DreamlightScene[] = [];
@@ -95,9 +98,17 @@ export class TuyaLightPopup extends LitElement {
     }
   }
 
+  private get _groupMembers(): string[] {
+    if (!this.config?.entity) return [];
+    return getGroupMemberEntityIds(this.hass, this.config.entity);
+  }
+
   private get _activeEntityId(): string {
     if (!this.config) return "";
-    if (this._activeChannel === "aux") {
+    if (this._selectedMember && this._groupMembers.includes(this._selectedMember)) {
+      return this._selectedMember;
+    }
+    if (this._activeChannel === "aux" && this._groupMembers.length === 0) {
       const rel = discoverRelatedEntities(this.hass, this.config);
       if (rel.auxLightEntity) return rel.auxLightEntity;
     }
@@ -105,9 +116,10 @@ export class TuyaLightPopup extends LitElement {
   }
 
   private _syncInitialState(): void {
-    const st = this.hass?.states?.[this._activeEntityId];
+    const eid = this._activeEntityId;
+    const st = this.hass?.states?.[eid];
     if (!st) return;
-    const rgbic = getRgbicState(st);
+    const rgbic = getEffectiveRgbicState(this.hass, eid);
     if (rgbic?.gradient !== undefined) {
       this._gradient = Boolean(rgbic.gradient);
     }
@@ -128,12 +140,14 @@ export class TuyaLightPopup extends LitElement {
     this._favorites = await loadFavorites(this.hass, eid, this.config.favorites_helper);
 
     // 2. Load Dreamlight presets + persistent DIY scenes via tuya_lamp_local.get_scenes
+    const rgbicTargets = getRgbicTargetEntityIds(this.hass, eid, "any");
+    const queryEntity = rgbicTargets[0] || eid;
     try {
       const resp = await this.hass.callWS<any>({
         type: "call_service",
         domain: "tuya_lamp_local",
         service: "get_scenes",
-        service_data: { entity_id: eid },
+        service_data: { entity_id: queryEntity },
         return_response: true,
       });
       const data = resp?.response || resp;
@@ -203,27 +217,50 @@ export class TuyaLightPopup extends LitElement {
     this.hass.callService("light", "toggle", { entity_id: this._activeEntityId });
   }
 
+  // --- Dispatch RGBIC service in parallel across single light or all capable group members ---
+  private _callRgbicService(
+    service: "paint_segments" | "set_dreamlight_scene" | "set_music_mode",
+    feature: "paint" | "scene" | "music" | "any",
+    data: Record<string, any>
+  ): void {
+    if (!this.hass) return;
+    const targets = getRgbicTargetEntityIds(this.hass, this._activeEntityId, feature);
+    if (!targets.length) return;
+    void Promise.all(
+      targets.map((eid) =>
+        this.hass!.callService("tuya_lamp_local", service, {
+          entity_id: eid,
+          ...data,
+        })
+      )
+    );
+  }
+
   // --- Color / Brightness / Kelvin handlers ---
   private _onHsChange(e: CustomEvent<{ hs: [number, number]; commit: boolean }>): void {
     const { hs, commit } = e.detail;
-    const st = this.hass?.states?.[this._activeEntityId];
+    const eid = this._activeEntityId;
+    const st = this.hass?.states?.[eid];
     const bPct = this._optBright ?? (getBrightnessPct(st) || 100);
     this._optHs = hs;
     this._activeCombinationId = null;
 
-    if (supportsSegmentPaint(st) && this._tool === "brush") {
+    const canPaint = supportsSegmentPaint(this.hass, eid);
+    if (canPaint && this._tool === "brush") {
       // In Brush mode, picking a color updates the persistent brush color without overwriting the strip
       this._brushHs = hs;
       this._optHs = null;
       return;
     }
 
-    const segCount = getRgbicCapabilities(st)?.segment_count ?? this.config?.strip_segments ?? 20;
+    const segCount =
+      getEffectiveRgbicCapabilities(this.hass, eid)?.segment_count ??
+      this.config?.strip_segments ??
+      20;
     this._optSegments = Array.from({ length: segCount }, () => [hs[0], hs[1], bPct]);
 
-    if (supportsSegmentPaint(st) && this._tool === "fill") {
-      this.hass?.callService("tuya_lamp_local", "paint_segments", {
-        entity_id: this._activeEntityId,
+    if (canPaint && this._tool === "fill") {
+      this._callRgbicService("paint_segments", "paint", {
         tool: "fill",
         hs_color: hs,
         brightness_pct: bPct,
@@ -231,7 +268,7 @@ export class TuyaLightPopup extends LitElement {
       });
     } else {
       this.hass?.callService("light", "turn_on", {
-        entity_id: this._activeEntityId,
+        entity_id: eid,
         hs_color: hs,
         brightness: Math.max(1, Math.min(255, Math.round((bPct / 100) * 255))),
       });
@@ -243,19 +280,20 @@ export class TuyaLightPopup extends LitElement {
     e: CustomEvent<{ brightnessPct: number; isWhite: boolean; commit: boolean }>
   ): void {
     const { brightnessPct, isWhite, commit } = e.detail;
-    const st = this.hass?.states?.[this._activeEntityId];
+    const eid = this._activeEntityId;
+    const st = this.hass?.states?.[eid];
     this._optBright = brightnessPct;
 
     if (isWhite) {
       const payload = buildWhiteTurnOnPayload(st, brightnessPct);
       this.hass?.callService("light", "turn_on", {
-        entity_id: this._activeEntityId,
+        entity_id: eid,
         ...payload,
       });
     } else {
-      const hs = (this._tool === "brush" ? this._brushHs : null) ?? this._optHs ?? getCurrentHs(st);
+      const hs = this._optHs ?? getCurrentHs(st);
       this.hass?.callService("light", "turn_on", {
-        entity_id: this._activeEntityId,
+        entity_id: eid,
         hs_color: hs,
         brightness: Math.max(1, Math.min(255, Math.round((brightnessPct / 100) * 255))),
       });
@@ -265,11 +303,12 @@ export class TuyaLightPopup extends LitElement {
 
   private _onKelvinChange(e: CustomEvent<{ kelvin: number; commit: boolean }>): void {
     const { kelvin, commit } = e.detail;
-    const st = this.hass?.states?.[this._activeEntityId];
+    const eid = this._activeEntityId;
+    const st = this.hass?.states?.[eid];
     const bPct = this._optBright ?? (getBrightnessPct(st) || 100);
     const payload = buildWhiteTurnOnPayload(st, bPct, kelvin);
     this.hass?.callService("light", "turn_on", {
-      entity_id: this._activeEntityId,
+      entity_id: eid,
       ...payload,
     });
     if (commit) this._armSettleClear();
@@ -277,14 +316,17 @@ export class TuyaLightPopup extends LitElement {
 
   private _onCombinationSelect(e: CustomEvent<{ palette: CombinationPalette }>): void {
     const { palette } = e.detail;
-    const st = this.hass?.states?.[this._activeEntityId];
+    const eid = this._activeEntityId;
+    const st = this.hass?.states?.[eid];
     const bPct = this._optBright ?? (getBrightnessPct(st) || 100);
-    const segCount = getRgbicCapabilities(st)?.segment_count ?? this.config?.strip_segments ?? 20;
+    const segCount =
+      getEffectiveRgbicCapabilities(this.hass, eid)?.segment_count ??
+      this.config?.strip_segments ??
+      20;
     this._activeCombinationId = palette.id;
     this._optSegments = distributePaletteToSegments(palette.colors, bPct, segCount);
 
-    this.hass?.callService("tuya_lamp_local", "paint_segments", {
-      entity_id: this._activeEntityId,
+    this._callRgbicService("paint_segments", "paint", {
       tool: "combination",
       colors: palette.colors,
       brightness_pct: bPct,
@@ -295,12 +337,14 @@ export class TuyaLightPopup extends LitElement {
 
   private _toggleGradient(): void {
     this._gradient = !this._gradient;
-    const st = this.hass?.states?.[this._activeEntityId];
-    if (!supportsSegmentPaint(st)) return;
-    const segCount = getRgbicCapabilities(st)?.segment_count ?? this.config?.strip_segments ?? 20;
-    const segs = this._optSegments ?? getDisplaySegments(st, segCount);
-    this.hass?.callService("tuya_lamp_local", "paint_segments", {
-      entity_id: this._activeEntityId,
+    const eid = this._activeEntityId;
+    if (!supportsSegmentPaint(this.hass, eid)) return;
+    const segCount =
+      getEffectiveRgbicCapabilities(this.hass, eid)?.segment_count ??
+      this.config?.strip_segments ??
+      20;
+    const segs = this._optSegments ?? getDisplaySegments(this.hass, eid, segCount);
+    this._callRgbicService("paint_segments", "paint", {
       tool: "segments",
       segments: segs,
       gradient: this._gradient,
@@ -310,10 +354,15 @@ export class TuyaLightPopup extends LitElement {
   // --- Interactive Strip Paint / Erase ---
   private _onSegmentPaint(e: CustomEvent<{ tool: PaintTool; index: number }>): void {
     const { tool, index } = e.detail;
-    const st = this.hass?.states?.[this._activeEntityId];
-    const segCount = getRgbicCapabilities(st)?.segment_count ?? this.config?.strip_segments ?? 20;
-    const current = [...(this._optSegments ?? getDisplaySegments(st, segCount))];
-    const hs = (this._tool === "brush" ? this._brushHs : null) ?? this._optHs ?? getCurrentHs(st);
+    const eid = this._activeEntityId;
+    const st = this.hass?.states?.[eid];
+    const segCount =
+      getEffectiveRgbicCapabilities(this.hass, eid)?.segment_count ??
+      this.config?.strip_segments ??
+      20;
+    const current = [...(this._optSegments ?? getDisplaySegments(this.hass, eid, segCount))];
+    const hs =
+      (this._tool === "brush" ? this._brushHs : null) ?? this._optHs ?? getCurrentHs(st);
     const bPct = this._optBright ?? (getBrightnessPct(st) || 100);
 
     if (tool === "eraser") {
@@ -348,12 +397,13 @@ export class TuyaLightPopup extends LitElement {
     if (!this._pendingStrokeIndices.size || !this.hass) return;
     const indices = Array.from(this._pendingStrokeIndices).sort((a, b) => a - b);
     this._pendingStrokeIndices.clear();
-    const st = this.hass.states[this._activeEntityId];
-    const hs = (this._tool === "brush" ? this._brushHs : null) ?? this._optHs ?? getCurrentHs(st);
+    const eid = this._activeEntityId;
+    const st = this.hass.states[eid];
+    const hs =
+      (this._tool === "brush" ? this._brushHs : null) ?? this._optHs ?? getCurrentHs(st);
     const bPct = this._optBright ?? (getBrightnessPct(st) || 100);
 
-    this.hass.callService("tuya_lamp_local", "paint_segments", {
-      entity_id: this._activeEntityId,
+    this._callRgbicService("paint_segments", "paint", {
       tool,
       hs_color: hs,
       brightness_pct: bPct,
@@ -366,7 +416,9 @@ export class TuyaLightPopup extends LitElement {
   private async _onFavoriteAdd(e: CustomEvent<{ hs: [number, number] }>): Promise<void> {
     if (!this.hass) return;
     const [h, s] = e.detail.hs;
-    const exists = this._favorites.some(([fh, fs]) => Math.abs(fh - h) <= 4 && Math.abs(fs - s) <= 4);
+    const exists = this._favorites.some(
+      ([fh, fs]) => Math.abs(fh - h) <= 4 && Math.abs(fs - s) <= 4
+    );
     if (exists) return;
     const next = [...this._favorites, [h, s] as [number, number]].slice(-12);
     this._favorites = next;
@@ -378,13 +430,9 @@ export class TuyaLightPopup extends LitElement {
     if (!this.hass) return;
     const sc = e.detail.scene;
     if (sc.id) {
-      this.hass.callService("tuya_lamp_local", "set_dreamlight_scene", {
-        entity_id: this._activeEntityId,
-        scene_id: sc.id,
-      });
+      this._callRgbicService("set_dreamlight_scene", "scene", { scene_id: sc.id });
     } else {
-      this.hass.callService("tuya_lamp_local", "set_dreamlight_scene", {
-        entity_id: this._activeEntityId,
+      this._callRgbicService("set_dreamlight_scene", "scene", {
         animation: sc.animation || "flowing",
         speed: sc.speed ?? 75,
         brightness_pct: sc.brightness ?? 100,
@@ -425,23 +473,21 @@ export class TuyaLightPopup extends LitElement {
     e: CustomEvent<{ enabled: boolean; mode: string; sensitivity: number }>
   ): void {
     if (!this.hass) return;
+    const eid = this._activeEntityId;
     const { enabled, mode, sensitivity } = e.detail;
     if (!enabled) {
       this.hass.callService("light", "turn_on", {
-        entity_id: this._activeEntityId,
+        entity_id: eid,
         effect: "off",
       });
       return;
     }
-    if (getRgbicCapabilities(this.hass.states[this._activeEntityId])) {
-      this.hass.callService("tuya_lamp_local", "set_music_mode", {
-        entity_id: this._activeEntityId,
-        mode,
-        sensitivity,
-      });
+    const rgbicTargets = getRgbicTargetEntityIds(this.hass, eid, "any");
+    if (rgbicTargets.length > 0) {
+      this._callRgbicService("set_music_mode", "any", { mode, sensitivity });
     } else {
       this.hass.callService("light", "turn_on", {
-        entity_id: this._activeEntityId,
+        entity_id: eid,
         effect: "Music",
       });
     }
@@ -572,29 +618,48 @@ export class TuyaLightPopup extends LitElement {
     }
 
     .channel-pill {
-      display: inline-flex;
+      display: flex;
       gap: 4px;
       margin-top: 8px;
       padding: 3px;
       border-radius: 999px;
       background: rgba(255, 255, 255, 0.08);
+      overflow-x: auto;
+      scrollbar-width: none;
+      max-width: 100%;
+    }
+
+    .channel-pill::-webkit-scrollbar {
+      display: none;
     }
 
     .channel-pill button {
       border: none;
       border-radius: 999px;
-      padding: 5px 12px;
+      padding: 5px 11px;
       font: inherit;
       font-size: 12px;
       font-weight: 600;
       background: transparent;
-      color: var(--secondary-text-color, rgba(255, 255, 255, 0.7));
+      color: var(--secondary-text-color, rgba(255, 255, 255, 0.72));
       cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      white-space: nowrap;
+      flex-shrink: 0;
     }
 
     .channel-pill button.active {
       background: var(--primary-color, #2b8cff);
       color: #ffffff;
+    }
+
+    .member-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      border: 1px solid rgba(255, 255, 255, 0.35);
     }
 
     .content {
@@ -768,22 +833,35 @@ export class TuyaLightPopup extends LitElement {
     `;
   }
 
+  private _switchTarget(memberId: string | null): void {
+    this._selectedMember = memberId;
+    this._optHs = null;
+    this._optBright = null;
+    this._optSegments = null;
+    this._loadedForEntity = null;
+    this._syncInitialState();
+    void this._loadRemoteData();
+  }
+
   render() {
     if (!this.open || !this.config || !this.hass) return html``;
 
     const entityId = this._activeEntityId;
     const st = this.hass.states[entityId];
-    const related = discoverRelatedEntities(this.hass, this.config);
+    const groupMembers = this._groupMembers;
+    const related = discoverRelatedEntities(this.hass, this.config, entityId);
     const isOn = st?.state === "on";
+    const rootState = this.hass.states[this.config.entity];
     const title =
-      this.config.name || String(st?.attributes?.friendly_name || entityId);
-    const canPaint = supportsSegmentPaint(st);
-    const canDreamlight = supportsDreamlightScenes(st);
-    const canMusic = supportsMusicMode(st);
-    const rgbicState = getRgbicState(st);
-    const segCount = getRgbicCapabilities(st)?.segment_count ?? this.config.strip_segments ?? 20;
-    const displaySegments = this._optSegments ?? getDisplaySegments(st, segCount);
-    const previewMode = resolvePreviewMode(this.config, st, related);
+      this.config.name || String(rootState?.attributes?.friendly_name || this.config.entity);
+    const canPaint = supportsSegmentPaint(this.hass, entityId);
+    const canDreamlight = supportsDreamlightScenes(this.hass, entityId);
+    const canMusic = supportsMusicMode(this.hass, entityId);
+    const effCaps = getEffectiveRgbicCapabilities(this.hass, entityId);
+    const rgbicState = getEffectiveRgbicState(this.hass, entityId);
+    const segCount = effCaps?.segment_count ?? this.config.strip_segments ?? 20;
+    const displaySegments = this._optSegments ?? getDisplaySegments(this.hass, entityId, segCount);
+    const previewMode = resolvePreviewMode(this.config, this.hass, entityId, related);
     const accent = getLightAccentCss(st);
     const auxState = related.auxLightEntity ? this.hass.states[related.auxLightEntity] : undefined;
 
@@ -811,8 +889,15 @@ export class TuyaLightPopup extends LitElement {
             <div class="top-bar">
               <div class="title-col">
                 <div class="title">${this._page === "scene" ? "Szenen" : title}</div>
-                ${related.areaName
-                  ? html`<div class="area">${related.areaName}</div>`
+                ${related.areaName || groupMembers.length > 0
+                  ? html`<div class="area">
+                      ${[
+                        related.areaName,
+                        groupMembers.length > 0 ? `Gruppe · ${groupMembers.length} Lichter` : "",
+                      ]
+                        .filter(Boolean)
+                        .join(" · ")}
+                    </div>`
                   : ""}
               </div>
               <div class="top-actions">
@@ -825,32 +910,62 @@ export class TuyaLightPopup extends LitElement {
               </div>
             </div>
 
-            ${related.auxLightEntity
+            ${groupMembers.length > 0
               ? html`
                   <div class="channel-pill">
                     <button
-                      class=${this._activeChannel === "main" ? "active" : ""}
-                      @click=${() => {
-                        this._activeChannel = "main";
-                        this._loadedForEntity = null;
-                        this._loadRemoteData();
-                      }}
+                      class=${this._selectedMember === null ? "active" : ""}
+                      @click=${() => this._switchTarget(null)}
                     >
-                      Hauptlicht
+                      Alle (${groupMembers.length})
                     </button>
-                    <button
-                      class=${this._activeChannel === "aux" ? "active" : ""}
-                      @click=${() => {
-                        this._activeChannel = "aux";
-                        this._loadedForEntity = null;
-                        this._loadRemoteData();
-                      }}
-                    >
-                      Sockel
-                    </button>
+                    ${groupMembers.map((mid) => {
+                      const mst = this.hass!.states[mid];
+                      const mName = String(
+                        mst?.attributes?.friendly_name || mid.replace(/^light\./, "")
+                      );
+                      const mOn = mst?.state === "on";
+                      return html`
+                        <button
+                          class=${this._selectedMember === mid ? "active" : ""}
+                          @click=${() => this._switchTarget(mid)}
+                        >
+                          <span
+                            class="member-dot"
+                            style="background:${mOn ? getLightAccentCss(mst) : "rgba(180,180,195,0.28)"}"
+                          ></span>
+                          ${mName}
+                        </button>
+                      `;
+                    })}
                   </div>
                 `
-              : ""}
+              : related.auxLightEntity
+                ? html`
+                    <div class="channel-pill">
+                      <button
+                        class=${this._activeChannel === "main" ? "active" : ""}
+                        @click=${() => {
+                          this._activeChannel = "main";
+                          this._loadedForEntity = null;
+                          void this._loadRemoteData();
+                        }}
+                      >
+                        Hauptlicht
+                      </button>
+                      <button
+                        class=${this._activeChannel === "aux" ? "active" : ""}
+                        @click=${() => {
+                          this._activeChannel = "aux";
+                          this._loadedForEntity = null;
+                          void this._loadRemoteData();
+                        }}
+                      >
+                        Sockel
+                      </button>
+                    </div>
+                  `
+                : ""}
           </div>
 
           <div class="content">
@@ -861,7 +976,9 @@ export class TuyaLightPopup extends LitElement {
                     .mode=${previewMode}
                     .isOn=${isOn}
                     .gradient=${this._gradient}
-                    .interactive=${canPaint && this._lightTab !== "white" && this._lightTab !== "combination"}
+                    .interactive=${canPaint &&
+                    this._lightTab !== "white" &&
+                    this._lightTab !== "combination"}
                     .tool=${this._tool}
                     .animated=${rgbicState?.mode === "dreamlight_scene"}
                     .auxColor=${getLightAccentCss(auxState)}
@@ -878,7 +995,9 @@ export class TuyaLightPopup extends LitElement {
                       .supportsColor=${supportsColor(st)}
                       .supportsColorTemp=${supportsColorTemp(st)}
                       .supportsCombinations=${canPaint}
-                      .hsColor=${(this._tool === "brush" ? this._brushHs : null) ?? this._optHs ?? getCurrentHs(st)}
+                      .hsColor=${(this._tool === "brush" ? this._brushHs : null) ??
+                      this._optHs ??
+                      getCurrentHs(st)}
                       .brightnessPct=${this._optBright ?? (getBrightnessPct(st) || 100)}
                       .kelvin=${Number(st?.attributes?.color_temp_kelvin || 3500)}
                       .minKelvin=${Number(st?.attributes?.min_color_temp_kelvin || 2700)}
@@ -924,7 +1043,7 @@ export class TuyaLightPopup extends LitElement {
                   <tuya-music-panel
                     .active=${rgbicState?.mode === "music" ||
                     String(st?.attributes?.effect || "").toLowerCase() === "music"}
-                    .supportsAdvancedMusic=${Boolean(getRgbicCapabilities(st)?.music_dp)}
+                    .supportsAdvancedMusic=${Boolean(effCaps?.music_dp)}
                     @music-apply=${this._onMusicApply}
                   ></tuya-music-panel>
                 `
