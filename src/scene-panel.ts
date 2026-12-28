@@ -86,7 +86,7 @@ export class TuyaScenePanel extends LitElement {
       width: 16px;
       height: 3px;
       border-radius: 99px;
-      background: #ffffff;
+      background: var(--primary-text-color, #ffffff);
     }
 
     .add-btn {

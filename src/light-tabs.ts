@@ -26,6 +26,7 @@ export class TuyaLightTabs extends LitElement {
   @state() private _dragHs: [number, number] | null = null;
   @state() private _dragBright: number | null = null;
   @state() private _dragKelvin: number | null = null;
+  @state() private _editFavorites = false;
 
   private _lastThrottleTs = 0;
 
@@ -78,8 +79,8 @@ export class TuyaLightTabs extends LitElement {
     .picker-card {
       border-radius: 18px;
       overflow: hidden;
-      background: rgba(255, 255, 255, 0.06);
-      border: 1px solid rgba(255, 255, 255, 0.12);
+      background: color-mix(in srgb, var(--primary-text-color, #ffffff) 6%, transparent);
+      border: 1px solid color-mix(in srgb, var(--primary-text-color, #ffffff) 13%, transparent);
     }
 
     /* 2D HS Colour Field */
@@ -255,10 +256,11 @@ export class TuyaLightTabs extends LitElement {
     }
 
     .fav-dot {
+      position: relative;
       width: 34px;
       height: 34px;
       border-radius: 50%;
-      border: 2px solid rgba(255, 255, 255, 0.25);
+      border: 2px solid color-mix(in srgb, var(--primary-text-color, #ffffff) 26%, transparent);
       cursor: pointer;
       flex-shrink: 0;
       transition: transform 110ms ease, border-color 110ms ease;
@@ -266,15 +268,32 @@ export class TuyaLightTabs extends LitElement {
 
     .fav-dot:hover {
       transform: scale(1.08);
-      border-color: #ffffff;
+      border-color: var(--primary-text-color, #ffffff);
+    }
+
+    .fav-dot.removing {
+      border-color: #ff6b6b;
+    }
+
+    .fav-dot .fav-x {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      border-radius: 50%;
+      background: rgba(0, 0, 0, 0.45);
+      color: #ffffff;
+      font-size: 13px;
+      font-weight: 700;
     }
 
     .fav-add {
       width: 34px;
       height: 34px;
       border-radius: 50%;
-      border: 1.5px dashed rgba(255, 255, 255, 0.38);
-      background: rgba(255, 255, 255, 0.06);
+      border: 1.5px dashed color-mix(in srgb, var(--primary-text-color, #ffffff) 38%, transparent);
+      background: color-mix(in srgb, var(--primary-text-color, #ffffff) 6%, transparent);
       color: var(--primary-text-color, #ffffff);
       display: inline-flex;
       align-items: center;
@@ -283,6 +302,33 @@ export class TuyaLightTabs extends LitElement {
       line-height: 1;
       cursor: pointer;
       flex-shrink: 0;
+    }
+
+    .fav-edit {
+      width: 30px;
+      height: 30px;
+      border-radius: 50%;
+      border: 1px solid color-mix(in srgb, var(--primary-text-color, #ffffff) 18%, transparent);
+      background: color-mix(in srgb, var(--primary-text-color, #ffffff) 6%, transparent);
+      color: var(--secondary-text-color, rgba(255, 255, 255, 0.7));
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+
+    .fav-edit.active {
+      background: rgba(255, 90, 90, 0.22);
+      border-color: #ff6b6b;
+      color: #ff8a8a;
+    }
+
+    .combo-bright-wrap {
+      margin-top: 10px;
+      border-radius: 14px;
+      overflow: hidden;
+      border: 1px solid color-mix(in srgb, var(--primary-text-color, #ffffff) 12%, transparent);
     }
 
     /* Combination 6-column pie-chart grid (Screenshot 4) */
@@ -486,6 +532,16 @@ export class TuyaLightTabs extends LitElement {
     );
   }
 
+  private _removeFavorite(index: number): void {
+    this.dispatchEvent(
+      new CustomEvent("favorite-remove", {
+        detail: { index },
+        bubbles: true,
+        composed: true,
+      })
+    );
+  }
+
   private _renderBrightnessBar(standalone: boolean, isWhite: boolean) {
     const pct = this._dragBright ?? Math.max(1, this.brightnessPct || 100);
     return html`
@@ -588,18 +644,39 @@ export class TuyaLightTabs extends LitElement {
       <div class="fav-row">
         <span class="fav-label">Favoriten</span>
         ${this.favorites.map(
-          ([h, s]) => html`
+          ([h, s], idx) => html`
             <button
-              class="fav-dot"
+              class="fav-dot ${this._editFavorites ? "removing" : ""}"
               style="background:${hsToCss(h, s, 100)}"
-              title="Favorit H ${h}° S ${s}%"
-              @click=${() => this._pickColorCard([h, s])}
-            ></button>
+              title=${this._editFavorites ? "Favorit entfernen" : `Favorit H ${h}° S ${s}%`}
+              @click=${() =>
+                this._editFavorites ? this._removeFavorite(idx) : this._pickColorCard([h, s])}
+              @contextmenu=${(e: Event) => {
+                e.preventDefault();
+                this._removeFavorite(idx);
+              }}
+            >
+              ${this._editFavorites ? html`<span class="fav-x">✕</span>` : ""}
+            </button>
           `
         )}
         <button class="fav-add" title="Aktuelle Farbe als Favorit speichern" @click=${this._addCurrentFavorite}>
           +
         </button>
+        ${this.favorites.length > 0
+          ? html`
+              <button
+                class="fav-edit ${this._editFavorites ? "active" : ""}"
+                title=${this._editFavorites ? "Fertig" : "Favoriten löschen"}
+                @click=${() => (this._editFavorites = !this._editFavorites)}
+              >
+                <ha-icon
+                  icon=${this._editFavorites ? "mdi:check" : "mdi:trash-can-outline"}
+                  style="--mdc-icon-size:16px"
+                ></ha-icon>
+              </button>
+            `
+          : ""}
       </div>
     `;
   }
@@ -617,6 +694,9 @@ export class TuyaLightTabs extends LitElement {
             ></button>
           `
         )}
+      </div>
+      <div class="combo-bright-wrap">
+        ${this._renderBrightnessBar(false, false)}
       </div>
     `;
   }

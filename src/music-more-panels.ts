@@ -4,6 +4,12 @@ import { MUSIC_MODES } from "./color-utils";
 import { formatCountdownSeconds } from "./ha-helpers";
 import type { HassEntity, HomeAssistant, RelatedDeviceEntities } from "./types";
 
+const POWER_MEMORY_LABELS: Record<string, string> = {
+  initial: "Standard (Werkseinstellung)",
+  memory: "Letzter Zustand (Memory)",
+  custom: "Benutzerdefiniert",
+};
+
 const TIMER_PRESETS: ReadonlyArray<{ label: string; seconds: number }> = [
   { label: "Aus", seconds: 0 },
   { label: "15 Min", seconds: 900 },
@@ -344,6 +350,12 @@ export class TuyaMorePanel extends LitElement {
     this.hass.callService("select", "select_option", { entity_id: eid, option });
   }
 
+  private _setPowerMemory(option: string): void {
+    const eid = this.related?.powerMemoryEntity;
+    if (!this.hass || !eid) return;
+    this.hass.callService("select", "select_option", { entity_id: eid, option });
+  }
+
   private _toggleDnd(): void {
     const eid = this.related?.doNotDisturbEntity;
     if (!this.hass || !eid) return;
@@ -384,6 +396,9 @@ export class TuyaMorePanel extends LitElement {
     const dndState = this.related?.doNotDisturbEntity
       ? this.hass?.states?.[this.related.doNotDisturbEntity]
       : undefined;
+    const powerMemState = this.related?.powerMemoryEntity
+      ? this.hass?.states?.[this.related.powerMemoryEntity]
+      : undefined;
 
     return html`
       <div class="stack">
@@ -417,7 +432,7 @@ export class TuyaMorePanel extends LitElement {
             `
           : ""}
 
-        ${pixelState || orderState || dndState
+        ${pixelState || orderState || dndState || powerMemState
           ? html`
               <div class="block">
                 <div class="block-head"><span>Streifen- &amp; Geräteparameter</span></div>
@@ -447,6 +462,23 @@ export class TuyaMorePanel extends LitElement {
                         >
                           ${((orderState.attributes?.options as string[]) || []).map(
                             (opt) => html`<option value=${opt}>${opt}</option>`
+                          )}
+                        </select>
+                      </div>
+                    `
+                  : ""}
+                ${powerMemState
+                  ? html`
+                      <div class="row-item">
+                        <span>Einschaltverhalten</span>
+                        <select
+                          .value=${powerMemState.state}
+                          @change=${(e: Event) =>
+                            this._setPowerMemory((e.target as HTMLSelectElement).value)}
+                        >
+                          ${((powerMemState.attributes?.options as string[]) || []).map(
+                            (opt) =>
+                              html`<option value=${opt}>${POWER_MEMORY_LABELS[opt] || opt}</option>`
                           )}
                         </select>
                       </div>

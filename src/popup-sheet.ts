@@ -3,6 +3,7 @@ import { customElement, property, state } from "lit/decorators.js";
 import {
   FALLBACK_DREAMLIGHT_PRESETS,
   distributePaletteToSegments,
+  withAlpha,
 } from "./color-utils";
 import {
   buildWhiteTurnOnPayload,
@@ -91,7 +92,14 @@ export class TuyaLightPopup extends LitElement {
     super.disconnectedCallback();
   }
 
+  private _lastConfigEntity: string | null = null;
+
   updated(changed: Map<string, unknown>): void {
+    if (changed.has("config") && this.config?.entity !== this._lastConfigEntity) {
+      this._lastConfigEntity = this.config?.entity || null;
+      this._selectedMember = null;
+      this._loadedForEntity = null;
+    }
     if (changed.has("open") && this.open) {
       this._syncInitialState();
       this._loadRemoteData();
@@ -226,7 +234,7 @@ export class TuyaLightPopup extends LitElement {
     if (!this.hass) return;
     const targets = getRgbicTargetEntityIds(this.hass, this._activeEntityId, feature);
     if (!targets.length) return;
-    void Promise.all(
+    void Promise.allSettled(
       targets.map((eid) =>
         this.hass!.callService("tuya_lamp_local", service, {
           entity_id: eid,
@@ -246,8 +254,9 @@ export class TuyaLightPopup extends LitElement {
     this._activeCombinationId = null;
 
     const canPaint = supportsSegmentPaint(this.hass, eid);
-    if (canPaint && this._tool === "brush") {
-      // In Brush mode, picking a color updates the persistent brush color without overwriting the strip
+    if (canPaint && (this._tool === "brush" || this._tool === "eraser")) {
+      // Picking a color in Brush or Eraser mode switches cleanly to Brush without overwriting the strip
+      this._tool = "brush";
       this._brushHs = hs;
       this._optHs = null;
       return;
@@ -290,6 +299,40 @@ export class TuyaLightPopup extends LitElement {
         entity_id: eid,
         ...payload,
       });
+    } else if (supportsSegmentPaint(this.hass, eid)) {
+      const rgbic = getEffectiveRgbicState(this.hass, eid);
+      const segCount =
+        getEffectiveRgbicCapabilities(this.hass, eid)?.segment_count ??
+        this.config?.strip_segments ??
+        20;
+      const currentSegs = this._optSegments ?? getDisplaySegments(this.hass, eid, segCount);
+      const isMultiSegmentPaint =
+        rgbic?.mode === "paint" ||
+        this._activeCombinationId !== null ||
+        this._tool === "brush" ||
+        this._lightTab === "combination";
+
+      if (isMultiSegmentPaint) {
+        const scaled: SegmentColor[] = currentSegs.map((seg) =>
+          seg ? [seg[0], seg[1], brightnessPct] : null
+        );
+        this._optSegments = scaled;
+        this._callRgbicService("paint_segments", "paint", {
+          tool: "segments",
+          segments: scaled,
+          brightness_pct: brightnessPct,
+          gradient: this._gradient,
+        });
+      } else {
+        const hs = this._optHs ?? getCurrentHs(st);
+        this._optSegments = Array.from({ length: segCount }, () => [hs[0], hs[1], brightnessPct]);
+        this._callRgbicService("paint_segments", "paint", {
+          tool: "fill",
+          hs_color: hs,
+          brightness_pct: brightnessPct,
+          gradient: this._gradient,
+        });
+      }
     } else {
       const hs = this._optHs ?? getCurrentHs(st);
       this.hass?.callService("light", "turn_on", {
@@ -421,6 +464,13 @@ export class TuyaLightPopup extends LitElement {
     );
     if (exists) return;
     const next = [...this._favorites, [h, s] as [number, number]].slice(-12);
+    this._favorites = next;
+    await saveFavorites(this.hass, this._activeEntityId, next, this.config?.favorites_helper);
+  }
+
+  private async _onFavoriteRemove(e: CustomEvent<{ index: number }>): Promise<void> {
+    if (!this.hass) return;
+    const next = this._favorites.filter((_, i) => i !== e.detail.index);
     this._favorites = next;
     await saveFavorites(this.hass, this._activeEntityId, next, this.config?.favorites_helper);
   }
@@ -726,8 +776,8 @@ export class TuyaLightPopup extends LitElement {
     }
 
     .panel-surface {
-      background: rgba(255, 255, 255, 0.045);
-      border: 1px solid rgba(255, 255, 255, 0.1);
+      background: color-mix(in srgb, var(--primary-text-color, #ffffff) 4.5%, transparent);
+      border: 1px solid color-mix(in srgb, var(--primary-text-color, #ffffff) 11%, transparent);
       border-radius: 22px;
       padding: 10px 12px 14px;
     }
@@ -875,7 +925,7 @@ export class TuyaLightPopup extends LitElement {
         <div
           class="sheet"
           style="transform: translateY(${this._swipeOffsetY}px); box-shadow: ${isOn
-            ? `0 -8px 44px rgba(0,0,0,0.55), 0 0 28px ${accent}33`
+            ? `0 -8px 44px rgba(0,0,0,0.55), 0 0 30px ${withAlpha(accent, 0.25)}`
             : "0 -10px 44px rgba(0,0,0,0.55)"};"
         >
           <div
@@ -1011,6 +1061,7 @@ export class TuyaLightPopup extends LitElement {
                       @kelvin-change=${this._onKelvinChange}
                       @combination-select=${this._onCombinationSelect}
                       @favorite-add=${this._onFavoriteAdd}
+                      @favorite-remove=${this._onFavoriteRemove}
                     ></tuya-light-tabs>
                   </div>
                 `

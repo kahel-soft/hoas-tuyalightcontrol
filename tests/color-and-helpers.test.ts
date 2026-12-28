@@ -8,6 +8,7 @@ import {
   interpolateWaveDots,
   paletteConicGradient,
   rgbToHs,
+  withAlpha,
 } from "../src/color-utils";
 import {
   buildWhiteTurnOnPayload,
@@ -155,6 +156,11 @@ describe("ha-helpers", () => {
           device_id: "dev1",
           translation_key: "color_order",
         },
+        "select.buro_kai_led_gastebett_power_memory": {
+          entity_id: "select.buro_kai_led_gastebett_power_memory",
+          device_id: "dev1",
+          translation_key: "power_memory",
+        },
       },
       devices: { dev1: { id: "dev1", area_id: "buro" } },
       areas: { buro: { area_id: "buro", name: "Büro Kai" } },
@@ -167,6 +173,7 @@ describe("ha-helpers", () => {
     expect(related.countdownEntities).toEqual(["number.buro_kai_led_gastebett_countdown_timer"]);
     expect(related.pixelCountEntity).toBe("number.buro_kai_led_gastebett_pixel_count");
     expect(related.colorOrderEntity).toBe("select.buro_kai_led_gastebett_color_order");
+    expect(related.powerMemoryEntity).toBe("select.buro_kai_led_gastebett_power_memory");
     expect(resolvePreviewMode(cfg, hass, "light.gaming_led_couch", related)).toBe("strip");
 
     const scenes = discoverHaScenesForEntity(hass, "light.gaming_led_couch");
@@ -251,11 +258,16 @@ describe("ha-helpers", () => {
     expect(effState?.active_scene_id).toBe("iceland_blue");
     expect(effState?.gradient).toBe(true);
 
-    // Fan-out targets both bars
+    // Fan-out targets both bars when online, and skips unavailable members automatically
     expect(getRgbicTargetEntityIds(hass, groupId, "paint")).toEqual([
       "light.gaming_light_bar_1",
       "light.gaming_light_bar_2",
     ]);
+    hass.states["light.gaming_light_bar_1"].state = "unavailable";
+    expect(getRgbicTargetEntityIds(hass, groupId, "paint")).toEqual([
+      "light.gaming_light_bar_2",
+    ]);
+    hass.states["light.gaming_light_bar_1"].state = "off";
 
     // Discovers common area and both countdown timers
     const cfg = { type: "custom:tuya-light-control-card", entity: groupId };
@@ -268,6 +280,12 @@ describe("ha-helpers", () => {
     const scenes = discoverHaScenesForEntity(hass, groupId);
     expect(scenes).toHaveLength(1);
     expect(scenes[0].name).toBe("PC Gaming");
+  });
+
+  it("applies valid CSS alpha to rgb(), rgba(), and hex colors", () => {
+    expect(withAlpha("rgb(255, 153, 64)", 0.55)).toBe("rgba(255, 153, 64, 0.550)");
+    expect(withAlpha("rgba(10, 20, 30, 0.9)", 0.25)).toBe("rgba(10, 20, 30, 0.250)");
+    expect(withAlpha("#1e88ff", 0.5)).toBe("rgba(30, 136, 255, 0.500)");
   });
 
   it("formats German countdown strings cleanly", () => {

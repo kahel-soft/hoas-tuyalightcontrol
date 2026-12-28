@@ -56,6 +56,26 @@ export function hsToCss(h: number, s: number, v = 100, alpha?: number): string {
   return `rgb(${r}, ${g}, ${b})`;
 }
 
+/** Apply an alpha value (0..1) cleanly to any CSS rgb()/rgba()/#rrggbb color string. */
+export function withAlpha(cssColor: string, alpha: number): string {
+  const a = Math.max(0, Math.min(1, alpha));
+  const rgbMatch = cssColor.match(
+    /rgba?\(\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)/i
+  );
+  if (rgbMatch) {
+    return `rgba(${Math.round(Number(rgbMatch[1]))}, ${Math.round(Number(rgbMatch[2]))}, ${Math.round(Number(rgbMatch[3]))}, ${a.toFixed(3)})`;
+  }
+  const hexMatch = cssColor.trim().match(/^#([0-9a-f]{6})$/i);
+  if (hexMatch) {
+    const hex = hexMatch[1];
+    const r = parseInt(hex.slice(0, 2), 16);
+    const g = parseInt(hex.slice(2, 4), 16);
+    const b = parseInt(hex.slice(4, 6), 16);
+    return `rgba(${r}, ${g}, ${b}, ${a.toFixed(3)})`;
+  }
+  return cssColor;
+}
+
 /** Convert Kelvin (2000..7000) to approximate CSS color for warm/cool preview. */
 export function kelvinToCss(kelvin: number): string {
   const temp = Math.max(1000, Math.min(40000, kelvin)) / 100;

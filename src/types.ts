@@ -136,5 +136,6 @@ export interface RelatedDeviceEntities {
   pixelCountEntity: string | null;
   colorOrderEntity: string | null;
   doNotDisturbEntity: string | null;
+  powerMemoryEntity: string | null;
   auxLightEntity: string | null;
 }

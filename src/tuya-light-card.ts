@@ -1,6 +1,6 @@
 import { LitElement, css, html } from "lit";
 import { customElement, property, state } from "lit/decorators.js";
-import { hsToCss } from "./color-utils";
+import { hsToCss, withAlpha } from "./color-utils";
 import {
   discoverRelatedEntities,
   formatCountdownSeconds,
@@ -9,6 +9,7 @@ import {
   getEffectiveRgbicState,
   getGroupMemberEntityIds,
   getLightAccentCss,
+  isEntityUnavailable,
 } from "./ha-helpers";
 import "./popup-sheet";
 import type { TuyaLightPopup } from "./popup-sheet";
@@ -205,12 +206,16 @@ export class TuyaLightControlCard extends LitElement {
       gap: 12px;
     }
 
+    ha-card.unavailable {
+      opacity: 0.65;
+    }
+
     .icon-btn {
       width: 44px;
       height: 44px;
       border-radius: 14px;
-      border: 1px solid rgba(255, 255, 255, 0.14);
-      background: rgba(255, 255, 255, 0.08);
+      border: 1px solid color-mix(in srgb, var(--primary-text-color, #ffffff) 14%, transparent);
+      background: color-mix(in srgb, var(--primary-text-color, #ffffff) 8%, transparent);
       color: var(--primary-text-color, #ffffff);
       display: inline-flex;
       align-items: center;
@@ -287,9 +292,12 @@ export class TuyaLightControlCard extends LitElement {
       `;
     }
 
+    const isUnavailable = isEntityUnavailable(st);
     const isOn = st.state === "on";
     const name = this._config.name || String(st.attributes?.friendly_name || st.entity_id);
-    const icon = String(st.attributes?.icon || "mdi:led-strip-variant");
+    const icon = isUnavailable
+      ? "mdi:wifi-off"
+      : String(st.attributes?.icon || "mdi:led-strip-variant");
     const bPct = getBrightnessPct(st);
     const accent = getLightAccentCss(st);
     const rgbic = getEffectiveRgbicState(this.hass, this._config.entity);
@@ -318,7 +326,11 @@ export class TuyaLightControlCard extends LitElement {
       }
     }
 
-    let statusText = groupMembers.length > 0 ? `${groupMembers.length} Lichter · Aus` : "Aus";
+    let statusText = isUnavailable
+      ? "Nicht erreichbar"
+      : groupMembers.length > 0
+        ? `${groupMembers.length} Lichter · Aus`
+        : "Aus";
     if (isOn) {
       const prefix = groupMembers.length > 0 ? `${groupMembers.length} Lichter · ` : "";
       if (rgbic?.mode === "music" || String(st.attributes?.effect || "").toLowerCase() === "music") {
@@ -337,8 +349,9 @@ export class TuyaLightControlCard extends LitElement {
 
     return html`
       <ha-card
+        class=${isUnavailable ? "unavailable" : ""}
         style=${isOn
-          ? `border-color: ${accent}88; box-shadow: 0 4px 20px ${accent}2a;`
+          ? `border-color: ${withAlpha(accent, 0.55)}; box-shadow: 0 4px 22px ${withAlpha(accent, 0.18)};`
           : ""}
         @click=${this._openPopup}
       >
@@ -346,9 +359,10 @@ export class TuyaLightControlCard extends LitElement {
           <button
             class="icon-btn"
             style=${isOn
-              ? `background: ${accent}2e; border-color: ${accent}88; color: ${accent}; box-shadow: 0 0 14px ${accent}44;`
+              ? `background: ${withAlpha(accent, 0.2)}; border-color: ${withAlpha(accent, 0.55)}; color: ${accent}; box-shadow: 0 0 14px ${withAlpha(accent, 0.28)};`
               : ""}
-            title=${isOn ? "Ausschalten" : "Einschalten"}
+            title=${isUnavailable ? "Nicht erreichbar" : isOn ? "Ausschalten" : "Einschalten"}
+            ?disabled=${isUnavailable}
             @click=${this._toggleLight}
           >
             <ha-icon icon=${icon}></ha-icon>

@@ -98,6 +98,11 @@ export function getEffectiveRgbicCapabilities(
   };
 }
 
+/** Return true if the entity is missing, unavailable, or unknown. */
+export function isEntityUnavailable(stateObj: HassEntity | undefined): boolean {
+  return !stateObj || stateObj.state === "unavailable" || stateObj.state === "unknown";
+}
+
 /** Return the target entity IDs (single or group members) that support the given RGBIC feature. */
 export function getRgbicTargetEntityIds(
   hass: HomeAssistant | undefined,
@@ -106,7 +111,7 @@ export function getRgbicTargetEntityIds(
 ): string[] {
   if (!hass?.states || !entityId) return [];
   const targets = resolveEffectiveTargets(hass, entityId);
-  return targets.filter((eid) => {
+  const capable = targets.filter((eid) => {
     const caps = getRgbicCapabilities(hass.states[eid]);
     if (!caps) return false;
     if (feature === "paint") return Boolean(caps.paint_dp && (caps.segment_count ?? 20) > 1);
@@ -114,6 +119,12 @@ export function getRgbicTargetEntityIds(
     if (feature === "music") return Boolean(caps.music_dp);
     return Boolean(caps.paint_dp || caps.scene_dp || caps.music_dp);
   });
+  // For multi-target groups, skip offline members so one unavailable light never breaks the group
+  if (capable.length > 1) {
+    const online = capable.filter((eid) => !isEntityUnavailable(hass.states[eid]));
+    if (online.length > 0) return online;
+  }
+  return capable;
 }
 
 /** Extract typed RGBIC live state exposed by tuya_lamp_local v2.2+ on a single entity. */
@@ -377,6 +388,7 @@ export function discoverRelatedEntities(
     pixelCountEntity: null,
     colorOrderEntity: null,
     doNotDisturbEntity: null,
+    powerMemoryEntity: null,
     auxLightEntity: config.aux_entity || null,
   };
   if (!hass || !targetEntity) return result;
@@ -460,6 +472,12 @@ export function discoverRelatedEntities(
         (tkey === "color_order" || eid.includes("color_order") || eid.includes("farbreihenfolge"))
       ) {
         result.colorOrderEntity = eid;
+      } else if (
+        !result.powerMemoryEntity &&
+        eid.startsWith("select.") &&
+        (tkey === "power_memory" || eid.includes("power_memory") || eid.includes("einschaltverhalten"))
+      ) {
+        result.powerMemoryEntity = eid;
       } else if (
         !result.doNotDisturbEntity &&
         eid.startsWith("switch.") &&
